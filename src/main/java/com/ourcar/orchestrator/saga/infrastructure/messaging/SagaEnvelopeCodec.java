@@ -22,7 +22,9 @@ import java.util.regex.Pattern;
 @Component
 public class SagaEnvelopeCodec {
     private static final String SALES = "ourcar-shop-sales-service";
-    private static final String INVENTORY = "vehicle-inventory-service";
+    private static final String INVENTORY = "ourcar-shop-inventory-service";
+    private static final String LEGACY_INVENTORY = "vehicle-inventory-service";
+    private static final String TRANSITIONAL_INVENTORY = "oucar-shop-inventory-sevice";
     private static final String PAYMENT = "ourcar-shop-payment-service";
     private static final Pattern AMOUNT = Pattern.compile("[0-9]{1,17}\\.[0-9]{2}");
     private static final Pattern UTC = Pattern.compile(
@@ -79,11 +81,11 @@ public class SagaEnvelopeCodec {
                 yield new SagaEvent.PickedUp(time(value, "pickedUpAt"));
             }
             case "VehicleReserved" -> {
-                require(INVENTORY.equals(source));
+                require(isInventory(source));
                 yield new SagaEvent.Reserved(uuid(value, "vehicleUnitId"), amount(value));
             }
             case "VehicleUnavailable" -> {
-                require(INVENTORY.equals(source));
+                require(isInventory(source));
                 var reason = string(value, "reason");
                 require(Set.of("ALREADY_RESERVED", "ALREADY_SOLD", "NOT_FOUND").contains(reason));
                 yield new SagaEvent.Unavailable(uuid(value, "vehicleUnitId"), reason);
@@ -112,10 +114,14 @@ public class SagaEnvelopeCodec {
             case "CancelPayment" -> PAYMENT;
             default -> throw invalid();
         };
-        require(expectedSource.equals(source));
+        require(INVENTORY.equals(expectedSource) ? isInventory(source) : expectedSource.equals(source));
         require("CancelPayment".equals(action) ? Set.of("VOIDED", "REFUNDED", "NO_CHARGE").contains(result)
                 : Set.of("APPLIED", "ALREADY_APPLIED").contains(result));
         return new SagaEvent.Applied(uuid(value, "appliedMessageId"), action, result);
+    }
+
+    private boolean isInventory(String source) {
+        return INVENTORY.equals(source) || LEGACY_INVENTORY.equals(source) || TRANSITIONAL_INVENTORY.equals(source);
     }
 
     private BigDecimal amount(JsonNode node) {
