@@ -1,0 +1,29 @@
+spring:
+  application:
+    name: ourcar-shop-orchestrator
+  profiles:
+    default: local
+  task:
+    scheduling:
+      pool:
+        size: 3
+server:
+  port: ${SERVER_PORT:8083}
+  error:
+    include-message: never
+    include-binding-errors: never
+    include-stacktrace: never
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+orchestrator:
+  payment-timeout: ${SAGA_PAYMENT_TIMEOUT:PT30M}
+  retention: ${SAGA_RETENTION:P30D}
+  expiry-poll: ${SAGA_EXPIRY_POLL:PT15S}
+  outbox-poll: ${SAGA_OUTBOX_POLL:PT1S}

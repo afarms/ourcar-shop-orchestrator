@@ -1,0 +1,9 @@
+orchestrator:
+  aws:
+    region: ${AWS_REGION}
+    table: ${SAGA_STATE_TABLE_NAME:ourcar-shop-saga-state}
+    orchestrator-queue: ${ORCHESTRATOR_COMMAND_QUEUE_URL}
+    inventory-queue: ${INVENTORY_COMMAND_QUEUE_URL}
+    sales-queue: ${SALES_COMMAND_QUEUE_URL}
+    payment-queue: ${PAYMENT_COMMAND_QUEUE_URL}
+    notification-queue: ${NOTIFICATION_COMMAND_QUEUE_URL}
