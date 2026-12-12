@@ -5,7 +5,7 @@ COPY pom.xml .
 COPY src ./src
 RUN --mount=type=cache,target=/root/.m2 mvn -B -ntp package
 
-FROM eclipse-temurin:21-jre-jammy
+FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
 COPY --from=build /build/target/ourcar-shop-orchestrator-*.jar /app/app.jar
 USER 10001:10001
