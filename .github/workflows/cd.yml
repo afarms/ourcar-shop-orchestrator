@@ -5,10 +5,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      rollout:
+      deploy_to_eks:
         description: Roll out to an existing EKS deployment
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 30
     env:
       SERVICE: ourcar-shop-orchestrator
-      EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+      EKS_CLUSTER_NAME: ourcar-shop-prod
     defaults:
       run:
         shell: bash
@@ -36,22 +36,19 @@ jobs:
           persist-credentials: false
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_CD_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
       - uses: aws-actions/amazon-ecr-login@v2
-        id: ecr
       - name: Publish commit and latest tags
         id: image
-        env:
-          REGISTRY: ${{ steps.ecr.outputs.registry }}
         run: |
-          repo=$(aws ecr describe-repositories --repository-names "$SERVICE" --query 'repositories[0]')
+          repo=$(aws ecr describe-repositories --repository-names "$SERVICE" --query 'repositories[0]' --output json)
           if ! jq -e '.imageTagMutability == "IMMUTABLE_WITH_EXCLUSION" and .imageTagMutabilityExclusionFilters == [{"filterType":"WILDCARD","filter":"latest"}]' <<< "$repo" >/dev/null; then
             echo "::error::Configure $SERVICE with IMMUTABLE_WITH_EXCLUSION for exactly latest. See bootstrap k8s/README.md."
             exit 1
           fi
 
-          image="$REGISTRY/$SERVICE"
+          image=$(jq -er '.repositoryUri | strings | select(length > 0)' <<< "$repo")
           digest=$(aws ecr batch-get-image --repository-name "$SERVICE" --image-ids "imageTag=$GITHUB_SHA" \
             --query 'images[0].imageId.imageDigest' --output text)
           if [[ "$digest" == None ]]; then
@@ -70,9 +67,9 @@ jobs:
             aws ecr put-image --repository-name "$SERVICE" --image-tag latest --image-digest "$digest" \
               --image-manifest "file://$RUNNER_TEMP/image-manifest.json" --query 'image.imageId.imageDigest' --output text
           fi
-          echo "reference=$image@$digest" >> "$GITHUB_OUTPUT"
+          echo "reference=$image:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Roll out to EKS
-        if: github.event_name == 'push' || inputs.rollout
+        if: github.event_name == 'push' || inputs.deploy_to_eks
         env:
           IMAGE: ${{ steps.image.outputs.reference }}
         run: |
@@ -83,7 +80,7 @@ jobs:
           (cd "$dir" && printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum --check)
           chmod +x "$dir/kubectl"
           export PATH="$dir:$PATH"
-          aws eks update-kubeconfig --name "${EKS_CLUSTER_NAME:?Configure EKS_CLUSTER_NAME}"
+          aws eks update-kubeconfig --region "$AWS_REGION" --name "${EKS_CLUSTER_NAME:?Configure EKS_CLUSTER_NAME}"
           deployment=$(kubectl -n ourcar-shop get deployment "$SERVICE" --ignore-not-found -o name)
           if [[ -z "$deployment" ]]; then
             echo "::notice::Image published. Run the bootstrap k8s-cd.yml workflow for the first deployment."
