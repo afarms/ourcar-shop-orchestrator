@@ -17,7 +17,7 @@ Orquestração da SAGA de compra com Java 21, Spring Boot 3.5.16, DynamoDB e SQS
 | `vehicle-inventory-command-queue` | `ReserveVehicle`, `ConfirmSale`, `ReleaseReservation` |
 | `sales-command-queue` | `UpdateOrderStatus` com `RESERVED`, `CompleteOrder` com `WAITING_PICKUP`, `CancelOrder` |
 | `payment-command-queue` | `CreatePayment`, `CancelPayment` |
-| `notification-command-queue` | `SendEmail` para retirada e cancelamento |
+| `notification-command-queue` | `SendEmail` para retirada e cancelamento. A Notification Lambda executa o envio SMTP e trata as retentativas sem bloquear a SAGA. |
 | `orchestrator-command-queue`, evento interno | `PaymentFailed(PAYMENT_EXPIRED)` |
 
 O adaptador valida produtor, versão, UUIDs, moeda e payload. As confirmações são associadas ao ID e à revisão do comando. `buyerEmail` é persistido e repassado em `CreatePayment` e `SendEmail`. Logs de falha registram identificadores e tipos de erro, sem o e-mail ou o conteúdo da mensagem.
