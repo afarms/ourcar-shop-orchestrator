@@ -1,4 +1,4 @@
-name: CD · Java service
+name: CI/CD · ourcar-shop-orchestrator
 
 on:
   push:
@@ -12,15 +12,23 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: cd-prod
   cancel-in-progress: false
 
 jobs:
-  publish:
+  verify:
     if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  publish:
+    needs: verify
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     environment: prod
     timeout-minutes: 30
@@ -31,14 +39,34 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Validate production variables
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+        run: |
+          required=(AWS_REGION AWS_ROLE_ARN)
+          missing=()
+          for name in "${required[@]}"; do
+            if [[ -z "${!name}" ]]; then
+              missing+=("$name")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing GitHub Actions Variables for Orchestrator CD: ${missing[*]}. Configure them in this repository or its prod environment."
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: orchestrator-jar-${{ github.sha }}
+          path: verified
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-      - uses: aws-actions/amazon-ecr-login@v2
+      - uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
       - name: Publish commit and latest tags
         id: image
         run: |
@@ -52,7 +80,7 @@ jobs:
           digest=$(aws ecr batch-get-image --repository-name "$SERVICE" --image-ids "imageTag=$GITHUB_SHA" \
             --query 'images[0].imageId.imageDigest' --output text)
           if [[ "$digest" == None ]]; then
-            docker build --tag "$image:$GITHUB_SHA" .
+            docker build --target verified --tag "$image:$GITHUB_SHA" .
             docker push "$image:$GITHUB_SHA"
             digest=$(aws ecr describe-images --repository-name "$SERVICE" --image-ids "imageTag=$GITHUB_SHA" \
               --query 'imageDetails[0].imageDigest' --output text)
@@ -75,8 +103,8 @@ jobs:
         run: |
           dir=$(mktemp -d)
           base=https://dl.k8s.io/release/v1.35.2/bin/linux/amd64
-          curl -fsSL --retry 3 "$base/kubectl" -o "$dir/kubectl"
-          curl -fsSL --retry 3 "$base/kubectl.sha256" -o "$dir/kubectl.sha256"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$base/kubectl" -o "$dir/kubectl"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$base/kubectl.sha256" -o "$dir/kubectl.sha256"
           (cd "$dir" && printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum --check)
           chmod +x "$dir/kubectl"
           export PATH="$dir:$PATH"

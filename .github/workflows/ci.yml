@@ -3,13 +3,17 @@ name: CI · ourcar-shop-orchestrator
 on:
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      SONAR_TOKEN:
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-orchestrator-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -19,11 +23,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
           cache: 'maven'
-      - name: Compile and run unit tests
-        run: mvn -B test
+      - name: Run unit and integration tests with JaCoCo
+        run: mvn -B -Pintegration clean verify
+      - name: Publish JaCoCo HTML and XML
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-orchestrator
+          path: target/site/jacoco/
+          if-no-files-found: error
+      - name: Analyze main and internal pull requests with SonarQube Cloud
+        if: github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [ -z "$SONAR_TOKEN" ]; then
+            echo "::error::SONAR_TOKEN is required for SonarQube Cloud analysis."
+            exit 1
+          fi
+          test -s target/site/jacoco/jacoco.xml
+          mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.5.0.6356:sonar \
+            -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=300
+      - name: Save verified application for deployment
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: orchestrator-jar-${{ github.sha }}
+          path: target/ourcar-shop-orchestrator-*.jar
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
