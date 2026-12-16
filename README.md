@@ -1,13 +1,52 @@
 # ourcar-shop-orchestrator
 
-Orquestração da SAGA de compra com Java 21, Spring Boot 3.5.16, DynamoDB e SQS. O domínio e as portas ficam em `saga/core`. O controller interno recebe eventos tipados, o presenter projeta o envelope v1 e a infraestrutura integra Spring, AWS SDK v2 e o agendamento. O serviço expõe as probes `/actuator/health/liveness` e `/actuator/health/readiness` na porta padrão 8083.
+O orquestrador coordena a compra desde a reserva do veículo até a retirada. Se o comprador desistir ou uma etapa falhar, o serviço acompanha as ações necessárias para desfazer a operação.
+
+O serviço usa Java 21 e Spring Boot 3.5.16, com SQS para a troca de mensagens e DynamoDB para registrar o progresso de cada compra.
 
 ## Máquina de estados
 
-1. `CreateOrderSaga` abre a SAGA em `STARTED` e publica `ReserveVehicle`. `VehicleReserved` congela o preço, grava o prazo, muda para `WAITING_PAYMENT` e publica `UpdateOrderStatus(RESERVED)` e `CreatePayment`.
-2. A aprovação dentro do prazo abre `CONFIRMING_SALE`. Na mesma decisão são definidos os IDs de `ConfirmSale` e `CompleteOrder`. O primeiro é enfileirado imediatamente. A confirmação do Inventory libera o segundo, na mesma revisão e com `inventoryConfirmationMessageId`. A confirmação do Sales muda para `WAITING_PICKUP` e libera `SendEmail(READY_FOR_PICKUP)`. `OrderPickedUp` conclui a SAGA.
-3. Indisponibilidade, recusa, expiração e desistência abrem `CANCELING`. Cada compensação exigida deve ser confirmada antes de `CANCELED` e de `SendEmail(ORDER_CANCELED)`. Na desistência de compra paga, a liberação com `releaseSoldUnit=true` espera o estorno ou a confirmação de ausência de cobrança, e o cancelamento do Sales é emitido após a liberação.
-4. A desistência anterior à criação mantém o bloqueio e usa a criação tardia apenas para preencher o e-mail. Quando a reserva já havia sido solicitada, a compensação registra a liberação mesmo se a resposta da reserva estiver em trânsito. A aprovação tardia gera reconciliação via `CancelPayment(LATE_APPROVAL)`.
+As setas mostram o que faz a compra mudar de estado. Os nomes dos estados seguem a [implementação da SAGA](src/main/java/com/ourcar/orchestrator/saga/core/entity/Saga.java).
+
+```mermaid
+stateDiagram-v2
+    [*] --> STARTED : CreateOrderSaga
+    STARTED --> WAITING_PAYMENT : Veículo reservado
+    WAITING_PAYMENT --> CONFIRMING_SALE : Pagamento aprovado no prazo
+    CONFIRMING_SALE --> WAITING_PICKUP : Venda confirmada pelo Sales
+    WAITING_PICKUP --> COMPLETED : Veículo retirado
+    CONFIRMING_SALE --> COMPLETED : Retirada após confirmação do Inventory
+    COMPLETED --> [*]
+
+    [*] --> CANCELING : Desistência antes da criação
+    STARTED --> CANCELING : Indisponibilidade ou desistência
+    WAITING_PAYMENT --> CANCELING : Falha, expiração ou desistência
+    CONFIRMING_SALE --> CANCELING : Desistência
+    WAITING_PICKUP --> CANCELING : Desistência
+    CANCELING --> CANCELED : Compensações confirmadas
+    CANCELED --> [*]
+```
+
+### Da reserva à retirada
+
+| Etapa | Ação do orquestrador |
+| --- | --- |
+| Reserva | Ao receber `CreateOrderSaga`, solicita a reserva com `ReserveVehicle`. Quando o Inventory responde com `VehicleReserved`, fixa o preço e o prazo de pagamento, atualiza o pedido para `RESERVED` e solicita `CreatePayment`. |
+| Pagamento | Se a aprovação ocorrer antes do vencimento, define os IDs de `ConfirmSale` e `CompleteOrder` na mesma revisão e envia `ConfirmSale` ao Inventory. |
+| Confirmação | Após a confirmação do Inventory, envia `CompleteOrder` ao Sales com a revisão original e o `inventoryConfirmationMessageId`. Quando o Sales confirma a operação, solicita o e-mail `READY_FOR_PICKUP`. |
+| Retirada | O evento `OrderPickedUp` conclui a compra mesmo que a resposta do Sales ainda esteja em trânsito, desde que o Inventory já tenha confirmado a venda. |
+
+### Cancelamento e compensações
+
+A SAGA permanece em `CANCELING` até que os serviços confirmem todas as compensações necessárias. Ao chegar a `CANCELED`, o orquestrador solicita o e-mail `ORDER_CANCELED` assim que dispõe do endereço do comprador.
+
+| Situação | Como a SAGA responde |
+| --- | --- |
+| Desistência antes de `CreateOrderSaga` | Mantém o cancelamento e usa a mensagem de criação tardia apenas para obter o e-mail do comprador. |
+| Veículo indisponível | Cancela o pedido sem solicitar a liberação de uma unidade que o Inventory não reservou. |
+| Desistência antes da aprovação ou falha de pagamento | Cancela o pedido e o pagamento, se houver, e solicita a liberação da reserva mesmo que a resposta do Inventory ainda esteja em trânsito. |
+| Desistência após a aprovação | Aguarda o estorno ou a confirmação de que não houve cobrança, solicita a liberação com `releaseSoldUnit=true` e só envia `CancelOrder` ao Sales após a liberação. |
+| Aprovação tardia | Solicita `CancelPayment(LATE_APPROVAL)` para reconciliar a cobrança, inclusive se o pedido já estiver cancelado. |
 
 ## Contratos e entrega
 
@@ -17,28 +56,36 @@ Orquestração da SAGA de compra com Java 21, Spring Boot 3.5.16, DynamoDB e SQS
 | `vehicle-inventory-command-queue` | `ReserveVehicle`, `ConfirmSale`, `ReleaseReservation` |
 | `sales-command-queue` | `UpdateOrderStatus` com `RESERVED`, `CompleteOrder` com `WAITING_PICKUP`, `CancelOrder` |
 | `payment-command-queue` | `CreatePayment`, `CancelPayment` |
-| `notification-command-queue` | `SendEmail` para retirada e cancelamento. A Notification Lambda executa o envio SMTP e trata as retentativas sem bloquear a SAGA. |
+| `notification-command-queue` | `SendEmail` para retirada e cancelamento |
 | `orchestrator-command-queue`, evento interno | `PaymentFailed(PAYMENT_EXPIRED)` |
 
-O adaptador valida produtor, versão, UUIDs, moeda e payload. As confirmações são associadas ao ID e à revisão do comando. `buyerEmail` é persistido e repassado em `CreatePayment` e `SendEmail`. Logs de falha registram identificadores e tipos de erro, sem o e-mail ou o conteúdo da mensagem.
+O adaptador valida o produtor, a versão, os UUIDs, a moeda e o conteúdo de cada mensagem. Para identificar a ação confirmada, o orquestrador confere o ID e a revisão do comando.
 
-A tabela usa a PK `sagaId`. Um `TransactWriteItems` grava a SAGA com condição de versão, o item de inbox `INBOX#<messageId>` e os itens de outbox `OUTBOX#<messageId>`. O consumidor confirma a entrada no SQS após esse commit ou após verificar a deduplicação. A outbox usa um lease condicional com duração de um minuto. A publicação reaproveita o mesmo corpo e ID após falhas, inclusive quando o envio anterior pode ter sido aceito pelo SQS.
+O serviço armazena `buyerEmail` e o inclui em `CreatePayment` e `SendEmail`. A Notification Lambda cuida do envio SMTP e das novas tentativas sem bloquear a SAGA. Em caso de falha, os logs registram identificadores e tipos de erro, sem expor o e-mail ou o conteúdo da mensagem.
 
-## Persistência
+## Persistência e entrega confiável
 
-A persistência segue a divisão entre `persistence.adapter`, `persistence.repository` e `persistence.mapper`. O `SagaPersistenceAdapter` implementa os gateways do domínio e converte o estado e os comandos para o contrato Java `SagaRepository`. O `DynamoSagaRepository` concentra o SDK, as consultas, a transação condicional e os leases. Para trocar o banco, implemente o contrato do repositório e ajuste o bean de configuração. O novo repositório precisa manter a atomicidade entre estado, inbox e outbox, além da comparação de versão e dos leases.
+O domínio e as portas ficam em `saga/core`. O controller interno recebe eventos tipados e o presenter monta as mensagens. O `SagaPersistenceAdapter` converte os dados do domínio para o contrato `SagaRepository`, implementado pelo `DynamoSagaRepository` com o AWS SDK v2.
 
-## Expiração e TTL
+| Mecanismo | Como funciona |
+| --- | --- |
+| Gravação atômica | Na tabela com chave primária `sagaId`, uma única operação `TransactWriteItems` verifica a versão e grava o estado, a entrada `INBOX#<messageId>` e as saídas `OUTBOX#<messageId>`. |
+| Deduplicação | O consumidor confirma a mensagem no SQS após concluir a transação ou verificar que já a processou. |
+| Publicação | O publicador reserva cada item da outbox por um minuto com uma escrita condicional. Se houver falha, reutiliza o mesmo ID e conteúdo, inclusive quando o SQS pode ter aceitado o envio anterior. |
 
-Ao criar o pagamento, a transação grava o prazo no estado ativo e cria o item `EXPIRY#<sagaId>` com `expiresAt` em segundos Unix. O agendador consulta o índice existente `status-paymentDeadline-index`, carrega a SAGA com leitura consistente e grava por comparação de versão um único `PaymentFailed(PAYMENT_EXPIRED)` na outbox. A deleção física do temporizador pode ocorrer antes ou depois, pois a decisão usa o prazo do estado ativo.
+### Expiração e retenção
 
-A mesma GSI indexa a disponibilidade dos itens de outbox usando `status=OUTBOX`. O atributo `paymentDeadline` do índice usa UTC com precisão fixa. O TTL mantém os temporizadores, a inbox e os estados terminais pelo prazo aplicável. SAGAs ativas e envios ainda pendentes permanecem disponíveis para processamento.
+Ao criar o pagamento, o orquestrador registra o prazo na SAGA e grava o temporizador `EXPIRY#<sagaId>` com `expiresAt` em segundos Unix. O agendador consulta o índice `status-paymentDeadline-index` e faz uma leitura consistente da SAGA para verificar o vencimento, independentemente de quando o DynamoDB remover o temporizador.
+
+A verificação de versão garante que apenas um evento `PaymentFailed(PAYMENT_EXPIRED)` entre na outbox. O mesmo índice permite localizar envios disponíveis com `status=OUTBOX` e usa `paymentDeadline` em UTC com precisão fixa.
+
+O TTL se aplica aos temporizadores, às entradas da inbox e aos estados finais. SAGAs ativas e envios pendentes continuam disponíveis para processamento.
 
 ## Perfis e execução
 
 | Variável | Finalidade |
 | --- | --- |
-| `SPRING_PROFILES_ACTIVE` | `prod` para DynamoDB e SQS. O padrão é `local`. |
+| `SPRING_PROFILES_ACTIVE` | `local` (padrão) para execução em memória ou `prod` para DynamoDB e SQS |
 | `AWS_REGION` | Região da tabela e das filas |
 | `SAGA_STATE_TABLE_NAME` | Padrão `ourcar-shop-saga-state` |
 | `ORCHESTRATOR_COMMAND_QUEUE_URL` | Fila de entrada e envio de expiração |
@@ -50,29 +97,27 @@ A mesma GSI indexa a disponibilidade dos itens de outbox usando `status=OUTBOX`.
 | `SAGA_RETENTION` | Retenção de deduplicação e estados terminais, padrão `P30D` |
 | `SERVER_PORT` | Porta do Actuator, padrão `8083` |
 
-Em produção, vincule a role IRSA do orquestrador à ServiceAccount. Use a tabela com TTL em `expiresAt` e o índice `status-paymentDeadline-index` previstos na infraestrutura.
+Com Java 21 e Maven, escolha o comando conforme o objetivo.
 
-```powershell
-mvn spring-boot:run
-mvn -B test
-mvn -B -Pintegration clean verify
-```
+| Comando | Finalidade |
+| --- | --- |
+| `mvn spring-boot:run` | Iniciar o serviço em memória, sem clientes AWS |
+| `mvn -B test` | Executar os testes unitários sem Docker ou AWS |
+| `mvn -B -Pintegration clean verify` | Executar também os testes de integração com DynamoDB Local via Testcontainers e gerar a cobertura (requer Docker) |
 
-O perfil local usa armazenamento em memória e inicia sem clientes AWS. Os testes padrão dispensam Docker e AWS. O perfil de integração usa DynamoDB Local em Testcontainers e exercita transações condicionais, consulta de prazos, deduplicação e leases de publicação.
+O teste `DynamoSagaIT` verifica transações condicionais, consulta de prazos, deduplicação e reservas de publicação.
 
 ## Cobertura e SonarQube Cloud
 
-Com Java 21, Maven e Docker, execute `mvn -B -Pintegration clean verify`. O JaCoCo reúne os testes unitários e o `DynamoSagaIT`. Abra `target/site/jacoco/index.html` para consultar a cobertura. O scanner importa `target/site/jacoco/jacoco.xml`.
-
-1. No [Orchestrator do SonarQube Cloud](https://sonarcloud.io/dashboard?id=afarms_ourcar-shop-orchestrator), abra **Administration → Analysis Method** e desative **Automatic Analysis**.
-2. Use um token pessoal com permissão de análise do projeto. Salve-o como `SONAR_TOKEN` nos [segredos do repositório](https://github.com/afarms/ourcar-shop-orchestrator/settings/secrets/actions). O CI roda fora do ambiente `prod`.
-3. Abra um PR interno para `main`. Confira o artefato `jacoco-orchestrator`, a importação do XML e o Quality Gate no [CI](.github/workflows/ci.yml). PRs de forks e do Dependabot executam apenas os testes e a cobertura.
-4. Após o merge, confira **Measures → Coverage** na `main`. Compare **Overall Code** e **New Code**. A referência da branch pode incluir alterações anteriores ao PR.
+O JaCoCo reúne a cobertura dos testes unitários e de integração em `target/site/jacoco/`. Abra `index.html` para consultar o relatório local ou confira a importação de `jacoco.xml` no [CI](.github/workflows/ci.yml).
 
 ## Publicação
 
-Cada push na `main` inicia o [CI/CD](.github/workflows/cd.yml). O job `verify` executa o CI para o commit integrado. Testes com falha, token ausente, reprovação do Quality Gate ou espera superior a 300 segundos pelo Sonar bloqueiam `publish`.
+A cada push na `main`, o job `verify` do [CI/CD](.github/workflows/cd.yml) valida o commit integrado. O job `publish` fica bloqueado se os testes falharem, se faltar o token, se o Quality Gate reprovar o código ou se o SonarQube demorar mais de 300 segundos para responder.
 
-O estágio Docker `verified` usa o JAR validado na mesma execução. Se a tag imutável do commit já existir no ECR, o CD reutiliza a imagem. O build local com `docker build .` continua compilando a partir do código-fonte.
+Para publicar a imagem, o estágio Docker `verified` usa o JAR validado na mesma execução. Se a tag imutável do commit já existir no ECR, o CD reutiliza a imagem. Para compilar localmente a partir do código-fonte, execute `docker build .`.
 
-Para analisar a `main` sem publicar, execute `ci.yml` manualmente. A execução manual de `cd.yml` valida antes de publicar no ECR. Desmarque `deploy_to_eks` para pular a atualização do EKS.
+| Execução manual | Resultado |
+| --- | --- |
+| `ci.yml` | Analisa a `main` sem publicar |
+| `cd.yml` | Valida o código e publica no ECR. Desmarque `deploy_to_eks` para pular a atualização do EKS. |
